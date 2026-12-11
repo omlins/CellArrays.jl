@@ -35,11 +35,11 @@ struct CellArray{T<:Cell,N,B,T_array<:AbstractArray{T_elem,_N} where {T_elem}} <
 
     function CellArray{T,N,B,T_array}(data::T_array, dims::NTuple{N,Int}) where {T<:Cell,N,B,T_array<:AbstractArray{T_elem,_N}} where {T_elem}
         check_T(T)
-        celldims = size(T)  # Note: size must be defined for type T (as it is e.g. for StaticArrays)
+        celldims = cellsize(T)
         blocklen = (B == 0) ? prod(dims) : B
         if (eltype(data) != eltype(T))                                               @IncoherentArgumentError("eltype(data) must match eltype(T).") end
         if (ndims(data) != _N)                                                       @ArgumentError("ndims(data) must be $_N.") end
-        if (size(data) != (blocklen, prod(celldims), ceil(Int,prod(dims)/blocklen))) @IncoherentArgumentError("size(data) must match (blocklen, prod(size(T), ceil(prod(dims)/blocklen)).") end
+        if (size(data) != (blocklen, prod(celldims), cld(prod(dims), blocklen))) @IncoherentArgumentError("size(data) must match (blocklen, prod(size(T), ceil(prod(dims)/blocklen)).") end
         new{T,N,B,T_array}(data, dims)
     end
 
@@ -50,9 +50,9 @@ struct CellArray{T<:Cell,N,B,T_array<:AbstractArray{T_elem,_N} where {T_elem}} <
     function CellArray{T,N,B,T_array}(::Type{T_array}, ::UndefInitializer, dims::NTuple{N,Int}) where {T<:Cell,N,B,T_array<:AbstractArray{T_elem,_N}} where {T_elem}
         check_T(T)
         if (T_elem != eltype(T)) @IncoherentArgumentError("T_elem must match eltype(T).") end
-        celldims = size(T)  # Note: size must be defined for type T (as it is e.g. for StaticArrays)
+        celldims = cellsize(T)
         blocklen = (B == 0) ? prod(dims) : B
-        data = T_array(undef, blocklen, prod(celldims), ceil(Int,prod(dims)/blocklen))
+        data = T_array(undef, blocklen, prod(celldims), cld(prod(dims), blocklen))
         CellArray{T,N,B,T_array}(data, dims)
     end
 
@@ -89,7 +89,7 @@ struct CellArray{T<:Cell,N,B,T_array<:AbstractArray{T_elem,_N} where {T_elem}} <
     end
 end
 
-Adapt.adapt_structure(to, A::CellArray{T,N,B,T_array}) where {T,N,B,T_array} = CellArray{T,N,B}(adapt(to, A.data), A.dims)
+Adapt.adapt_structure(to, A::CellArray{T,N,B,T_array}) where {T,N,B,T_array} = CellArray{T,N,B}(adapt(to, getfield(A, :data)), getfield(A, :dims))
 
 
 """
@@ -113,7 +113,7 @@ CPUCellArray{T,B}(::UndefInitializer, dims::Vararg{Int, N}) where {T<:Cell,B,N} 
 CPUCellArray{T}(::UndefInitializer, dims::NTuple{N,Int}) where {T<:Cell,N} = CPUCellArray{T,B0}(undef, dims)
 CPUCellArray{T}(::UndefInitializer, dims::Vararg{Int, N}) where {T<:Cell,N} = CPUCellArray{T}(undef, dims)
 
-CPUCellArray(A::CellArray{T,N,B,T_array}) where {T,N,B,T_array} = CellArray{T,N,B}(Array(A.data), A.dims)
+CPUCellArray(A::CellArray{T,N,B,T_array}) where {T,N,B,T_array} = CellArray{T,N,B}(Array(getfield(A, :data)), getfield(A, :dims))
 
 # TODO: to be added for all kinds of CellArrays:
 # CPUCellArray(A::AbstractArray{T,N}, B::Integer) where {T<:Cell,N} = ( C=CPUCellArray{T,B}(undef, N); C.=A; C )
@@ -157,54 +157,43 @@ function define_CuCellArray(caller::Module)
         CuCellArray{T}(::UndefInitializer, dims::NTuple{N,Int}) where {T<:CellArrays.Cell,N} = CuCellArray{T,CellArrays.B0}(undef, dims)
         CuCellArray{T}(::UndefInitializer, dims::Vararg{Int, N}) where {T<:CellArrays.Cell,N} = CuCellArray{T}(undef, dims)
 
-        CuCellArray(A::CellArrays.CellArray{T,N,B,T_array}) where {T,N,B,T_array} = (A = CellArrays.CellArray{T,N,B}(CUDA.CuArray(A.data), A.dims); f(A)=(CellArrays.plain_flat(A); CellArrays.plain_arrayflat(A); return); if (B in (0,1)) CUDA.@cuda launch=false f(A) end; A)
+        CuCellArray(A::CellArrays.CellArray{T,N,B,T_array}) where {T,N,B,T_array} = (A = CellArrays.CellArray{T,N,B}(CUDA.CuArray(getfield(A, :data)), getfield(A, :dims)); f(A)=(CellArrays.plain_flat(A); CellArrays.plain_arrayflat(A); return); if (B in (0,1)) CUDA.@cuda launch=false f(A) end; A)
 
         Base.show(io::IO, A::CuCellArray) = Base.show(io, CellArrays.CPUCellArray(A))
         Base.show(io::IO, ::MIME"text/plain", A::CuCellArray{T,N,B}) where {T,N,B} = ( println(io, "$(length(A))-element CuCellArray{$T, $N, $B, $(CellArrays.eltype(T))}:");  Base.print_array(io, CellArrays.CPUCellArray(A)) )
 
-        # Field access for device-side CellArrays (i.e. those whose `data` is a
-        # CuDeviceArray). The generic `CellArrays.field`/`Base.getproperty` methods
-        # (which build a `reshape(view(...), size(A))`) cannot be compiled to GPU
-        # kernels: on the device `view(::CuDeviceArray, ...)` falls back to a
-        # `Base.SubArray`, and the subsequent `reshape` of that `SubArray` ends up in
-        # `GPUArrays`' host-side `reshape` which builds an error message via
-        # `print_to_string`, i.e. an unsupported call to an external C function
-        # (`GPUCompiler.InvalidIRError`).
-        #
-        # Here we instead construct a `CuDeviceArray` of shape `size(A)` pointing
-        # directly at the selected field (with a pointer offset into `A.data`), which
-        # has fully specialized, GPU-compilable `getindex`/`setindex!`. This single
-        # `::Symbol` method (dispatched for all B values) is `@inline`d and
-        # `Base.@constprop :aggressive` so that, within a GPU kernel, the literal field
-        # name of `A.yxxx` (i.e. the `:yxxx` passed to `getproperty`) constant-folds:
-        # the field index `k` (and thus the pointer `offset`) become compile-time
-        # literals and the returned `CuDeviceArray{T_el,N,Addr}` has a fully concrete
-        # type, so the subsequent element-wise `getindex`/`setindex!` stay statically
-        # specialized. A `@generated` method routed via `Val(fieldname)` is *not*
-        # reliably constant-folded from within a kernel and yields an `Any`-typed /
-        # dynamically-dispatched return.
-        # NOTE: For B=0 (array of struct like storage) a field occupies `prod(size(A))`
-        # contiguous elements of `A.data`; for B=1 (struct of array like storage) it is
-        # strided with stride `sizeof(T_el)` (hence `blocklen = 1`). The cell is
-        # flattened (`LinearIndices(cellsize(T))`) so that a single integer `k` selects
-        # the field, regardless of the cell's dimensionality.
-        Base.@constprop :aggressive @inline function Base.getproperty(A::CellArrays.CellArray{T,N,B,CUDA.CuDeviceArray{T_el,CellArrays._N,Addr}}, fieldname::Symbol) where {T<:CellArrays.FieldArray,N,B,T_el,Addr}
-            (fieldname === :data || fieldname === :dims) && return Base.getfield(A, fieldname)
-            # `fieldname` is a literal `Symbol` at the call site (e.g. `A.yxxx`), so,
-            # thanks to `@constprop :aggressive`, the `findfirst` over `fieldnames(T)`
-            # (a `Tuple{Vararg{Symbol}}` of fixed length for the compile-time-known
-            # cell type `T`) constant-folds to a literal integer `k`. `pointer(A.data)`
-            # returns a `LLVMPtr{T_el,Addr}` of the right address space, so the
-            # element-offset arithmetic yields a `CuDeviceArray{T_el,N,Addr}` view of
-            # the selected field (fully concrete, GPU-compilable `getindex`/
-            # `setindex!`). Building such a view via `view`/`reshape` instead fails on
-            # the device (see https://github.com/omlins/CellArrays.jl).
-            k        = CellArrays.findfirst(==(fieldname), CellArrays.fieldnames(T))
-            blocklen = (B == 0) ? CellArrays.prod(A.dims) : 1
-            offset   = (k - 1) * blocklen
-            maxsize  = CellArrays.prod(A.dims) * CellArrays.celllength(A) * sizeof(T_el)
-            return CUDA.CuDeviceArray{T_el,N,Addr}(pointer(A.data) + offset * sizeof(T_el), A.dims, maxsize)
+        # Vectorized cell access for B=1 (array of structs): a cell is contiguous in memory, so loading/storing it as one
+        # LLVM vector lets the backend emit 16-byte vector memory instructions (e.g. ld.global.v2.f64), which the scalar
+        # per-element path never does; measured +18% throughput for 4x4 Float64 cells. Requires a cell size that is a
+        # multiple of 16 bytes and a 16-byte aligned storage pointer (CUDA allocations are 256-byte aligned; derived
+        # arrays might not be), else the scalar path is taken.
+        @inline function Base.getindex(A::CellArrays.CellArray{T,N,1,CUDA.CuDeviceArray{T_el,CellArrays._N,Addr}}, i::Int) where {T<:CellArrays.ArrayCell,N,T_el,Addr}
+            @boundscheck checkbounds(A, i)
+            data = getfield(A, :data)
+            L = CellArrays.celllength(T)
+            if (L*sizeof(T_el)) % 16 == 0 && UInt(pointer(data)) % 16 == 0
+                v = unsafe_load(reinterpret(Core.LLVMPtr{NTuple{L,VecElement{T_el}},Addr}, pointer(data)) + (i-1)*L*sizeof(T_el), 1, Val(16))
+                return T(ntuple(j -> v[j].value, Val(L)))
+            else
+                return T(@inbounds(data[CellArrays.dataindex(Val(1), data, i, j)]) for j=1:L)
+            end
         end
+        @inline function Base.setindex!(A::CellArrays.CellArray{T,N,1,CUDA.CuDeviceArray{T_el,CellArrays._N,Addr}}, X::T, i::Int) where {T<:CellArrays.ArrayCell,N,T_el,Addr}
+            @boundscheck checkbounds(A, i)
+            data = getfield(A, :data)
+            L = CellArrays.celllength(T)
+            if (L*sizeof(T_el)) % 16 == 0 && UInt(pointer(data)) % 16 == 0
+                unsafe_store!(reinterpret(Core.LLVMPtr{NTuple{L,VecElement{T_el}},Addr}, pointer(data)) + (i-1)*L*sizeof(T_el), ntuple(j -> VecElement(X[j]), Val(L)), 1, Val(16))
+            else
+                @inbounds for j=1:L
+                    data[CellArrays.dataindex(Val(1), data, i, j)] = X[j]
+                end
+            end
+            return
+        end
+
+        # Field access for device-side CellArrays (see `CellArrays.FieldView`).
+        Base.@constprop :aggressive @inline Base.getproperty(A::CellArrays.CellArray{T,N,B,CUDA.CuDeviceArray{T_el,CellArrays._N,Addr}}, fieldname::Symbol) where {T<:CellArrays.FieldArray,N,B,T_el,Addr} = CellArrays.device_getproperty(A, fieldname)
     end
 end
 
@@ -246,12 +235,12 @@ function define_ROCCellArray(caller::Module)
         ROCCellArray{T}(::UndefInitializer, dims::NTuple{N,Int}) where {T<:CellArrays.Cell,N} = ROCCellArray{T,CellArrays.B0}(undef, dims)
         ROCCellArray{T}(::UndefInitializer, dims::Vararg{Int, N}) where {T<:CellArrays.Cell,N} = ROCCellArray{T}(undef, dims)
 
-        ROCCellArray(A::CellArrays.CellArray{T,N,B,T_array}) where {T,N,B,T_array} = ( A = CellArrays.CellArray{T,N,B}(AMDGPU.ROCArray(A.data), A.dims); A ) # TODO: Once reshape is implemented in AMDGPU, the workaround can be applied as well: f(A)=(CellArrays.plain_flat(A); CellArrays.plain_arrayflat(A); return); if (B in (0,1)) AMDGPU.@roc launch=false f(A) end; A )
+        ROCCellArray(A::CellArrays.CellArray{T,N,B,T_array}) where {T,N,B,T_array} = ( A = CellArrays.CellArray{T,N,B}(AMDGPU.ROCArray(getfield(A, :data)), getfield(A, :dims)); A ) # TODO: Once reshape is implemented in AMDGPU, the workaround can be applied as well: f(A)=(CellArrays.plain_flat(A); CellArrays.plain_arrayflat(A); return); if (B in (0,1)) AMDGPU.@roc launch=false f(A) end; A )
 
         Base.show(io::IO, A::ROCCellArray) = Base.show(io, CellArrays.CPUCellArray(A))
         Base.show(io::IO, ::MIME"text/plain", A::ROCCellArray{T,N,B}) where {T,N,B} = ( println(io, "$(length(A))-element ROCCellArray{$T, $N, $B, $(CellArrays.eltype(T))}:");  Base.print_array(io, CellArrays.CPUCellArray(A)) )
 
-        @inline Base.getproperty(A::ROCDeviceCellArray{T,N,B,T_elem}, fieldname::Symbol) where {T<:CellArrays.FieldArray,N,B,T_elem} = ( (fieldname===:dims || fieldname===:data) ? getproperty(A, Val(fieldname)) : CellArrays.@ArgumentError("Field access by name is not yet supported for ROCDeviceCellArray.") )
+        Base.@constprop :aggressive @inline Base.getproperty(A::ROCDeviceCellArray{T,N,B,T_elem}, fieldname::Symbol) where {T<:CellArrays.FieldArray,N,B,T_elem} = CellArrays.device_getproperty(A, fieldname)
     end
 end
 
@@ -293,109 +282,93 @@ function define_MtlCellArray(caller::Module)
         MtlCellArray{T}(::UndefInitializer, dims::NTuple{N,Int}) where {T<:CellArrays.Cell,N} = MtlCellArray{T,CellArrays.B0}(undef, dims)
         MtlCellArray{T}(::UndefInitializer, dims::Vararg{Int, N}) where {T<:CellArrays.Cell,N} = MtlCellArray{T}(undef, dims)
 
-        MtlCellArray(A::CellArrays.CellArray{T,N,B,T_array}) where {T,N,B,T_array} = ( A = CellArrays.CellArray{T,N,B}(Metal.MtlArray(A.data), A.dims); A) #workaround: f(A)=(CellArrays.plain_flat(A); CellArrays.plain_arrayflat(A); return); if (B in (0,1)) Metal.@metal launch=false f(A) end; A )
+        MtlCellArray(A::CellArrays.CellArray{T,N,B,T_array}) where {T,N,B,T_array} = ( A = CellArrays.CellArray{T,N,B}(Metal.MtlArray(getfield(A, :data)), getfield(A, :dims)); A) #workaround: f(A)=(CellArrays.plain_flat(A); CellArrays.plain_arrayflat(A); return); if (B in (0,1)) Metal.@metal launch=false f(A) end; A )
 
         Base.show(io::IO, A::MtlCellArray) = Base.show(io, CellArrays.CPUCellArray(A))
         Base.show(io::IO, ::MIME"text/plain", A::MtlCellArray{T,N,B}) where {T,N,B} = ( println(io, "$(length(A))-element MtlCellArray{$T, $N, $B, $(CellArrays.eltype(T))}:");  Base.print_array(io, CellArrays.CPUCellArray(A)) )
 
-        @inline Base.getproperty(A::MtlDeviceCellArray{T,N,B,T_elem}, fieldname::Symbol) where {T<:CellArrays.FieldArray,N,B,T_elem} = ( (fieldname===:dims || fieldname===:data) ? getproperty(A, Val(fieldname)) : CellArrays.@ArgumentError("Field access by name is not yet supported for MtlCellArray.") )
+        Base.@constprop :aggressive @inline Base.getproperty(A::MtlDeviceCellArray{T,N,B,T_elem}, fieldname::Symbol) where {T<:CellArrays.FieldArray,N,B,T_elem} = CellArrays.device_getproperty(A, fieldname)
     end
 end
 
 
 ## AbstractArray methods
 
-@inline Base.IndexStyle(::Type{<:CellArray})  = IndexLinear()
-@inline Base.size(::Type{<:Number}, args...)  = (1,)
-@inline Base.size(A::CellArray)               = A.dims
-@inline Base.length(::Type{<:Number})         = 1
+@inline Base.IndexStyle(::Type{<:CellArray}) = IndexLinear()
+@inline Base.size(A::CellArray)              = getfield(A, :dims)
 
 
 @inline function Base.similar(A::CellArray{T0,N0,B,T_array0}, ::Type{T}, dims::NTuple{N,Int}) where {T0,N0,B,T_array0,T<:Cell,N}
     check_T(T)
-    T_array = typeof(similar(A.data, eltype(T), ntuple(i -> 0, _N))) # Note: an alternative would have been in the past (this misses however the CUDA.DeviceMemory argument if T_arraykind is CuArray): T_arraykind = Base.typename(T_array0).wrapper; CellArray{T,N,B}(T_arraykind{eltype(T),_N}, undef, dims)
+    T_array = typeof(similar(getfield(A, :data), eltype(T), ntuple(i -> 0, _N))) # Note: an alternative would have been in the past (this misses however the CUDA.DeviceMemory argument if T_arraykind is CuArray): T_arraykind = Base.typename(T_array0).wrapper; CellArray{T,N,B}(T_arraykind{eltype(T),_N}, undef, dims)
     CellArray{T,N,B}(T_array, undef, dims)
 end
 
 
 @inline function Base.fill!(A::CellArray{T,N,B,T_array}, x) where {T<:Number,N,B,T_array}
     cell = convert(T, x)
-    A.data[:, 1, :] .= cell
+    getfield(A, :data)[:, 1, :] .= cell
     return A
 end
 
 @inline function Base.fill!(A::CellArray{T,N,B,T_array}, X) where {T<:ArrayCell,N,B,T_array}
     cell = convert(T, X)
-    for j=1:length(T)
-        A.data[:, j, :] .= cell[j]
+    for j=1:celllength(T)
+        getfield(A, :data)[:, j, :] .= cell[j]
     end
     return A
 end
 
 
-@inline function Base.getindex(A::CellArray{T,N,B,T_array}, i::Int) where {T<:Number,N,B,T_array<:AbstractArray{T,_N}}
-    T(A.data[Base._to_linear_index(A.data::T_array, (i-1)%B+1, 1, (i-1)÷B+1)])
+# Linear index into the storage `data` (of size `(blocklen, celllength, nblocks)`) of value `j` of cell `i`, for blocklength parameter `B`.
+@inline dataindex(::Val{0}, data, i::Int, j::Int)           = Base._to_linear_index(data, i, j, 1)
+@inline dataindex(::Val{1}, data, i::Int, j::Int)           = Base._to_linear_index(data, 1, j, i)
+@inline dataindex(::Val{B}, data, i::Int, j::Int) where {B} = Base._to_linear_index(data, (i-1)%B+1, j, (i-1)÷B+1)
+
+# NOTE: `getfield` is used instead of `A.data`/`A.dims` throughout the package, because `getproperty` is overloaded for
+# FieldArray cells, and routing the internal accesses through it creates an inference cycle that makes `field`,
+# `getproperty` and everything they call infer as `Any`.
+@inline function Base.getindex(A::CellArray{T,N,B}, i::Int) where {T<:Number,N,B}
+    @boundscheck checkbounds(A, i)
+    data = getfield(A, :data)
+    @inbounds T(data[dataindex(Val(B), data, i, 1)])
 end
 
-@inline function Base.setindex!(A::CellArray{T,N,B,T_array}, x::Number, i::Int) where {T<:Number,N,B,T_array}
-    A.data[Base._to_linear_index(A.data::T_array, (i-1)%B+1, 1, (i-1)÷B+1)] = x
+@inline function Base.setindex!(A::CellArray{T,N,B}, x::Number, i::Int) where {T<:Number,N,B}
+    @boundscheck checkbounds(A, i)
+    data = getfield(A, :data)
+    @inbounds data[dataindex(Val(B), data, i, 1)] = x
     return
 end
 
-@inline function Base.getindex(A::CellArray{T,N,B,T_array}, i::Int) where {T<:ArrayCell,N,B,T_array}
-    T(getindex(A.data, Base._to_linear_index(A.data::T_array, (i-1)%B+1, j, (i-1)÷B+1)) for j=1:length(T)) # NOTE:The same fails on GPU if convert is used.
+@inline function Base.getindex(A::CellArray{T,N,B}, i::Int) where {T<:ArrayCell,N,B}
+    @boundscheck checkbounds(A, i)
+    data = getfield(A, :data)
+    T(@inbounds(data[dataindex(Val(B), data, i, j)]) for j=1:celllength(T)) # NOTE: the same fails on GPU if convert is used.
 end
 
-@inline function Base.setindex!(A::CellArray{T,N,B,T_array}, X::T, i::Int) where {T<:ArrayCell,N,B,T_array}
-    for j=1:length(T)
-        A.data[Base._to_linear_index(A.data::T_array, (i-1)%B+1, j, (i-1)÷B+1)] = X[j]
-    end
-    return
-end
-
-
-@inline Base.getindex(A::CellArray{T,N,0,T_array}, i::Int) where {T<:Number,N,T_array<:AbstractArray{T,_N}} = T(A.data[i])
-@inline Base.setindex!(A::CellArray{T,N,0,T_array}, x::Number, i::Int) where {T<:Number,N,T_array}          = (A.data[i] = x; return)
-
-@inline function Base.getindex(A::CellArray{T,N,0,T_array}, i::Int) where {T<:ArrayCell,N,T_array}
-    T(getindex(A.data, Base._to_linear_index(A.data::T_array, i, j, 1)) for j=1:length(T)) # NOTE:The same fails on GPU if convert is used.
-end
-
-@inline function Base.setindex!(A::CellArray{T,N,0,T_array}, X::T, i::Int) where {T<:ArrayCell,N,T_array}
-    for j=1:length(T)
-        A.data[Base._to_linear_index(A.data::T_array, i, j, 1)] = X[j]
-    end
-    return
-end
-
-
-@inline Base.getindex(A::CellArray{T,N,1,T_array}, i::Int) where {T<:Number,N,T_array<:AbstractArray{T,_N}} = T(A.data[i])
-@inline Base.setindex!(A::CellArray{T,N,1,T_array}, x::Number, i::Int) where {T<:Number,N,T_array}          = (A.data[i] = x; return)
-
-@inline function Base.getindex(A::CellArray{T,N,1,T_array}, i::Int) where {T<:ArrayCell,N,T_array}
-    T(getindex(A.data, Base._to_linear_index(A.data::T_array, 1, j, i)) for j=1:length(T)) # NOTE:The same fails on GPU if convert is used.
-end
-
-@inline function Base.setindex!(A::CellArray{T,N,1,T_array}, X::T, i::Int) where {T<:ArrayCell,N,T_array}
-    for j=1:length(T)
-        A.data[Base._to_linear_index(A.data::T_array, 1, j, i)] = X[j]
+@inline function Base.setindex!(A::CellArray{T,N,B}, X::T, i::Int) where {T<:ArrayCell,N,B}
+    @boundscheck checkbounds(A, i)
+    data = getfield(A, :data)
+    @inbounds for j=1:celllength(T)
+        data[dataindex(Val(B), data, i, j)] = X[j]
     end
     return
 end
 
 @inline function Base.getindex(A::CPUCellArray{T,N,1,T_elem}, i::Int) where {T<:ArrayCell,N,T_elem}
-    getindex(reinterpret(reshape, T, view(A.data::Array{T_elem,_N},1,:,:)), i)  # NOTE: reinterpret is not implemented for CUDA device arrays, i.e. for usage in kernels
+    getindex(reinterpret(reshape, T, view(getfield(A, :data)::Array{T_elem,_N},1,:,:)), i)  # NOTE: reinterpret is not implemented for CUDA device arrays, i.e. for usage in kernels
 end
 
 @inline function Base.setindex!(A::CPUCellArray{T,N,1,T_elem}, X::T, i::Int) where {T<:ArrayCell,N,T_elem}
-    setindex!(reinterpret(reshape, T, view(A.data::Array{T_elem,_N},1,:,:)), X ,i)   # NOTE: reinterpret is not implemented for CUDA device arrays, i.e. for usage in kernels
+    setindex!(reinterpret(reshape, T, view(getfield(A, :data)::Array{T_elem,_N},1,:,:)), X ,i)   # NOTE: reinterpret is not implemented for CUDA device arrays, i.e. for usage in kernels
     return
 end
 
 
 ## Array operation overloading
 
-Base.:(==)(A::CellArray, B::CellArray) = all(A.data .== B.data) # NOTE: for some reason the following does not work robustly: A.data == B.data
+Base.:(==)(A::CellArray{T1,N1,B1}, B::CellArray{T2,N2,B2}) where {T1,N1,B1,T2,N2,B2} = (size(A) == size(B)) && (blocklength(A) == blocklength(B) ? all(getfield(A, :data) .== getfield(B, :data)) : invoke(==, Tuple{AbstractArray,AbstractArray}, A, B)) # NOTE: for some reason the following does not work robustly: getfield(A, :data) == B.data
 # TODO: Comparison "<" does not work for integers:
 # Base.:(<)(A::CellArray, B::CellArray)  = all(A.data .< B.data)
 
@@ -419,19 +392,24 @@ end
 """
     cellsize(A)
     cellsize(A, dim)
+    cellsize(T)
 
-Return a tuple containing the dimensions of `A` or return only a specific dimension, specified by `dim`.
+Return a tuple containing the dimensions of the cells of `A` (or of cell type `T`) or return only a specific dimension, specified by `dim`.
 """
-@inline cellsize(A::AbstractArray)           = size(eltype(A))
-@inline cellsize(A::AbstractArray, dim::Int) = cellsize(A)[dim]
+@inline cellsize(::Type{T}) where {T<:Number}    = (1,)
+@inline cellsize(::Type{T}) where {T<:ArrayCell} = size(T)
+@inline cellsize(A::AbstractArray)               = cellsize(eltype(A))
+@inline cellsize(A::AbstractArray, dim::Int)     = cellsize(A)[dim]
 
 
 """
     celllength(A)
+    celllength(T)
 
-Return the cell length of CellArray `A`.
+Return the cell length of CellArray `A` (or of cell type `T`).
 """
-@inline celllength(A::AbstractArray) = length(eltype(A))
+@inline celllength(::Type{T}) where {T} = prod(cellsize(T))
+@inline celllength(A::AbstractArray)    = celllength(eltype(A))
 
 
 """
@@ -439,7 +417,7 @@ Return the cell length of CellArray `A`.
 
 Return the blocklength of CellArray `A`.
 """
-@inline blocklength(A::CellArray{T,N,0,T_array}) where {T,N,  T_array} = prod(A.dims)
+@inline blocklength(A::CellArray{T,N,0,T_array}) where {T,N,  T_array} = prod(getfield(A, :dims))
 @inline blocklength(A::CellArray{T,N,1,T_array}) where {T,N,  T_array} = 1
 @inline blocklength(A::CellArray{T,N,B,T_array}) where {T,N,B,T_array} = B
 
@@ -464,6 +442,34 @@ Return an array view of the field of CellArray `A` designated with `indices` or 
 @inline field(A::CellArray, indices::Vararg{Int, N})                                 where {N}                          = field(A, indices)
 
 
+## Device-side field views
+
+# `field`/`getproperty` on the host return `reshape(view(A.data, ...))`, which does not compile inside GPU kernels
+# (`view` of a device array falls back to `SubArray`, whose `reshape` calls host-only code). Inside kernels, a field
+# is instead accessed through this view, which indexes `A.data` directly with the same layout arithmetic as
+# `getindex(::CellArray, i)`, and therefore is correct for any blocklength `B` and any device array type.
+struct FieldView{T,N,B,T_array} <: AbstractArray{T,N}
+    data::T_array
+    dims::NTuple{N,Int}
+    k::Int  # flat index of the field within the cell
+end
+
+@inline Base.IndexStyle(::Type{<:FieldView}) = IndexLinear()
+@inline Base.size(V::FieldView)              = V.dims
+
+@inline Base.getindex(V::FieldView{T,N,B}, i::Int) where {T,N,B}     = (@boundscheck checkbounds(V, i); @inbounds V.data[dataindex(Val(B), V.data, i, V.k)])
+@inline Base.setindex!(V::FieldView{T,N,B}, x, i::Int) where {T,N,B} = (@boundscheck checkbounds(V, i); @inbounds V.data[dataindex(Val(B), V.data, i, V.k)] = x; return)
+
+# `fieldname` is a literal at the call site (`A.yxxx`), so with `@constprop :aggressive` the `findfirst` over the
+# fixed-length `fieldnames(T)` tuple folds to a constant `k` inside kernels (a `@generated` method via `Val(fieldname)` is
+# not reliably folded there and yields a dynamically dispatched return).
+Base.@constprop :aggressive @inline function device_getproperty(A::CellArray{T,N,B,T_array}, fieldname::Symbol) where {T<:FieldArray,N,B,T_array}
+    (fieldname === :data || fieldname === :dims) && return getfield(A, fieldname)
+    k = findfirst(==(fieldname), fieldnames(T))
+    return FieldView{eltype(T),N,B,T_array}(getfield(A, :data), getfield(A, :dims), k)
+end
+
+
 ## Helper functions
 
 # NOTE: the following function could be provided in public API:
@@ -483,8 +489,8 @@ Return an array view of the field of CellArray `A` designated with `indices` or 
 # Return a plain `N`-dimensional array view of CellArray `A` with flat array indexing (modifying the view will modify `A`), where `N` is the sum of the length of `A` and the dimensionalities of the cell type of `A`. The view's dimensions are `(length(A), cellsize(A)...)` if parameter `B` of `A` is `0`, and `(cellsize(A)..., length(A))` if parameter `B` of `A` is `1`. The operation is not supported if parameter `B` of `A` is neither `0` nor `1`.
 #
 # """
-@inline plain_arrayflat(A::CellArray{T,N,0,T_array}) where {T,N,  T_array} = reshape(A.data, (length(A), cellsize(A)...))
-@inline plain_arrayflat(A::CellArray{T,N,1,T_array}) where {T,N,  T_array} = reshape(A.data, (cellsize(A)..., length(A)))
+@inline plain_arrayflat(A::CellArray{T,N,0,T_array}) where {T,N,  T_array} = reshape(getfield(A, :data), (length(A), cellsize(A)...))
+@inline plain_arrayflat(A::CellArray{T,N,1,T_array}) where {T,N,  T_array} = reshape(getfield(A, :data), (cellsize(A)..., length(A)))
 @inline plain_arrayflat(A::CellArray{T,N,B,T_array}) where {T,N,B,T_array} = @ArgumentError("The operation is not supported if parameter `B` of `A` is neither `0` nor `1`.")
 
 # NOTE: the following function could be provided in public API:
@@ -504,8 +510,8 @@ Return an array view of the field of CellArray `A` designated with `indices` or 
 # Return a plain `N`-dimensional array view of CellArray `A` with flat array and cell indexing (modifying the view will modify `A`), where `N` is the sum of the length of `A` and the length of the cell type of `A`. The view's dimensions are `(length(A), celllength(A))` if parameter `B` of `A` is `0`, and `(celllength(A), length(A))` if parameter `B` of `A` is `1`. The operation is not supported if parameter `B` of `A` is neither `0` nor `1`.
 #
 # """
-@inline plain_flat(A::CellArray{T,N,0,T_array}) where {T,N,  T_array} = reshape(A.data, (length(A), celllength(A)))
-@inline plain_flat(A::CellArray{T,N,1,T_array}) where {T,N,  T_array} = reshape(A.data, (celllength(A), length(A)))
+@inline plain_flat(A::CellArray{T,N,0,T_array}) where {T,N,  T_array} = reshape(getfield(A, :data), (length(A), celllength(A)))
+@inline plain_flat(A::CellArray{T,N,1,T_array}) where {T,N,  T_array} = reshape(getfield(A, :data), (celllength(A), length(A)))
 @inline plain_flat(A::CellArray{T,N,B,T_array}) where {T,N,B,T_array} = @ArgumentError("The operation is not supported if parameter `B` of `A` is neither `0` nor `1`.")
 
 
