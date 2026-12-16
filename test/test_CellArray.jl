@@ -416,6 +416,9 @@ end
 				    return
 				end
 				E.data.=1;  @cuda blocks=size(E) add2D_CUDA_properties!(E, E); CUDA.synchronize();  @test all(Base.Array(E.yxxx) .== 11) && all(Base.Array(E.yyyy) .== 11)
+				E1 = CellArray{T2_Float,1}(undef, dims)
+				E1.data.=1; @cuda blocks=size(E1) add2D_CUDA_properties!(E1, E1); CUDA.synchronize(); @test all(Base.Array(E1.yxxx) .== 11) && all(Base.Array(E1.yyyy) .== 11) && all(Base.Array(E1.xxxx) .== 1)
+				F.data.=1;  @cuda blocks=size(F) add2D_CUDA_properties!(F, F); CUDA.synchronize();  @test CUDA.@allowscalar all(F[i].yxxx == 11 && F[i].yyyy == 11 && F[i].xxxx == 1 for i in eachindex(F))
 			# elseif array_type == "AMDGPU"  # TODO: activate once supported
 			# 	function add2D_AMDGPU_properties!(A, B)
 			# 		ix = (AMDGPU.blockIdx().x-1) * AMDGPU.blockDim().x + AMDGPU.threadIdx().x
@@ -465,6 +468,8 @@ end
 			@test F !== F3 && F == F3
 			@test G !== G3 && G == G3
 			@test H !== H3 && H == H3
+			A4 = CellArray{Float}(undef, reverse(dims)); A4.data .= 9
+			@test !(A == A4)
 			# Comparison does not work for integers:
 			# @test A !== A3 && !(A3 < A)
 			# # @test B !== B3 && !(B3 < B)
