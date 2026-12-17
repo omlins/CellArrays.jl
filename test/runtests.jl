@@ -5,7 +5,7 @@ import CellArrays # Precompile it.
 excludedfiles = [ "test_excluded.jl"];
 
 function runtests()
-    exename   = Base.julia_cmd()
+    juliacmd  = Base.julia_cmd() # NOTE: julia_cmd() forwards the options of this process (e.g. --code-coverage and --check-bounds set by Pkg.test) to the test processes.
     testdir   = pwd()
     istest(f) = endswith(f, ".jl") && startswith(basename(f), "test_")
     testfiles = sort(filter(istest, vcat([joinpath.(root, files) for (root, dirs, files) in walkdir(testdir)]...)))
@@ -20,7 +20,7 @@ function runtests()
             continue
         end
         try
-            run(`$exename -O3 --startup-file=no $(joinpath(testdir, f))`)
+            run(`$juliacmd -O3 --startup-file=no $(joinpath(testdir, f))`)
         catch ex
             nfail += 1
         end

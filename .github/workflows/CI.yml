@@ -54,10 +54,12 @@ jobs:
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
       - uses: julia-actions/julia-processcoverage@v1
-      - uses: codecov/codecov-action@v2
+      - uses: codecov/codecov-action@v7
         with:
           files: lcov.info
-          #version: "v0.1.15"
+          flags: cpu
+          token: ${{ secrets.CODECOV_TOKEN }} # NOTE: for pull requests from forks, the upload is done tokenless.
+          fail_ci_if_error: false
       # - uses: julia-actions/julia-uploadcoveralls@v1
       #   env:
       #     COVERALLS_TOKEN: ${{ secrets.COVERALLS_TOKEN }}
